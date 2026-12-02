@@ -2532,6 +2532,26 @@ fn client_minimize() {
 
     f.wait_and_dispatch();
     assert!(f.testwl.get_surface_data(surface).unwrap().minimized);
+    let wm_state = |connection: &mut Connection| {
+        connection
+            .get_reply(&x::GetProperty {
+                delete: false,
+                window: win_toplevel,
+                property: connection.atoms.wm_state,
+                r#type: connection.atoms.wm_state,
+                long_offset: 0,
+                long_length: 1,
+            })
+            .value::<u32>()
+            .first()
+            .and_then(|state| WmState::try_from(*state).ok())
+    };
+    // NormalState would read as a restore, and Wine would take the focus back.
+    assert_eq!(wm_state(&mut connection), Some(WmState::Iconic));
+
+    f.testwl.focus_toplevel(surface);
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    assert_eq!(wm_state(&mut connection), Some(WmState::Normal));
 }
 
 #[test]
