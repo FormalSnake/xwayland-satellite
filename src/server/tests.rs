@@ -2056,6 +2056,39 @@ fn late_output_scale_after_remove_output() {
 }
 
 #[test]
+fn output_offset_follows_remaining_output_on_leave() {
+    let (mut f, comp) = TestFixture::new_with_compositor();
+
+    let (_, left) = f.new_output(0, 0);
+    let (_, right) = f.new_output(500, 100);
+    f.run();
+
+    let window = Window::new(1);
+    let (_, toplevel_id) = f.create_toplevel(&comp, window);
+    f.testwl.move_surface_to_output(toplevel_id, &left);
+    f.run();
+    let mut pos = WindowDims {
+        x: 0,
+        y: 0,
+        width: 100,
+        height: 100,
+    };
+    f.assert_window_dimensions(window, toplevel_id, pos);
+
+    f.testwl.move_surface_to_output(toplevel_id, &right);
+    f.run();
+    pos.x = 500;
+    pos.y = 100;
+    f.assert_window_dimensions(window, toplevel_id, pos);
+
+    f.testwl.surface_leave_output(toplevel_id, &right);
+    f.run();
+    pos.x = 0;
+    pos.y = 0;
+    f.assert_window_dimensions(window, toplevel_id, pos);
+}
+
+#[test]
 fn output_offset_surface_positioning() {
     let (mut f, comp) = TestFixture::new_with_compositor();
 

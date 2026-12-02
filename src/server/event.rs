@@ -282,82 +282,65 @@ impl SurfaceEvents {
         let connection = &mut state.connection;
         let state = &mut state.inner;
 
-        let data = state.world.entity(target).unwrap();
-        let surface = data.get::<&WlSurface>().unwrap();
-        let mut cmd = CommandBuffer::new();
         match event {
             Event::Enter { output } => {
                 let output_entity = output.data().copied().unwrap();
-                let Ok(output_data) = state.world.entity(output_entity) else {
-                    return;
-                };
-                let Some(output) = output_data.get::<&WlOutput>() else {
-                    return;
-                };
-
-                surface.enter(&output);
-                let on_output = OnOutput(output_entity);
-
-                debug!("{} entered {}", surface.id(), output.id());
-
-                let mut query = data.query::<(&x::Window, &mut WindowData)>();
-                if let Some((window, win_data)) = query.get() {
-                    let Some(dimensions) = output_data.get::<&OutputDimensions>() else {
+                {
+                    let data = state.world.entity(target).unwrap();
+                    let surface = data.get::<&WlSurface>().unwrap();
+                    let Ok(output) = state.world.get::<&WlOutput>(output_entity) else {
                         return;
                     };
-                    win_data.update_output_offset(
-                        *window,
-                        WindowOutputOffset {
-                            x: dimensions.x - state.global_output_offset.x.value,
-                            y: dimensions.y - state.global_output_offset.y.value,
-                        },
-                        connection,
-                    );
-                    if state.last_focused_toplevel == Some(*window) {
-                        let output = get_output_name(Some(&on_output), &state.world);
-                        debug!("focused window changed outputs - resetting primary output");
-                        connection.focus_window(*window, output);
-                    }
-
-                    if state.fractional_scale.is_none() {
-                        let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
-                        data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
-                        drop(query);
-                        update_surface_viewport(
-                            &state.world,
-                            state.world.query_one(target).unwrap(),
-                        );
-                    } else {
-                        let scale = data.get::<&SurfaceScaleFactor>().unwrap();
-                        if update_output_scale(
-                            state.world.query_one(on_output.0).unwrap(),
-                            OutputScaleFactor::Fractional(scale.0),
-                        ) {
-                            state.updated_outputs.push(on_output.0);
-                        }
-                    }
+                    surface.enter(&output);
+                    debug!("{} entered {}", surface.id(), output.id());
                 }
-                cmd.insert_one(target, on_output);
+                let mut entered = state
+                    .world
+                    .remove_one::<EnteredOutputs>(target)
+                    .map_or_else(|_| Vec::new(), |e| e.0);
+                entered.retain(|o| *o != output_entity);
+                entered.push(output_entity);
+                drop(state.world.insert_one(target, EnteredOutputs(entered)));
+                put_on_output(target, output_entity, state, connection);
             }
             Event::Leave { output } => {
                 let output_entity = output.data().copied().unwrap();
-                let Ok(output) = state.world.get::<&WlOutput>(output_entity) else {
-                    return;
-                };
-                surface.leave(&output);
-                if data
-                    .get::<&OnOutput>()
-                    .is_some_and(|o| o.0 == output_entity)
                 {
-                    cmd.remove_one::<OnOutput>(target);
+                    let data = state.world.entity(target).unwrap();
+                    let surface = data.get::<&WlSurface>().unwrap();
+                    let Ok(output) = state.world.get::<&WlOutput>(output_entity) else {
+                        return;
+                    };
+                    surface.leave(&output);
+                }
+                let remaining = match state.world.get::<&mut EnteredOutputs>(target) {
+                    Ok(mut entered) => {
+                        entered.0.retain(|o| *o != output_entity);
+                        entered.0.clone()
+                    }
+                    Err(_) => Vec::new(),
+                };
+                if state
+                    .world
+                    .get::<&OnOutput>(target)
+                    .is_ok_and(|o| o.0 == output_entity)
+                {
+                    state.world.remove_one::<OnOutput>(target).unwrap();
+                    // The X window still sits at the origin of the output it left. Without
+                    // moving it to an output the surface is still on, X clients (Wine) size
+                    // themselves to the wrong output and the pointer is clamped to it.
+                    if let Some(next) = remaining
+                        .iter()
+                        .rev()
+                        .find(|o| state.world.get::<&OutputDimensions>(**o).is_ok())
+                    {
+                        put_on_output(target, *next, state, connection);
+                    }
                 }
             }
             Event::PreferredBufferScale { .. } => {}
             other => warn!("unhandled surface request: {other:?}"),
         }
-
-        drop(surface);
-        cmd.run_on(&mut state.world);
     }
 
     fn xdg_event<C: XConnection>(
@@ -1099,6 +1082,61 @@ impl Event for client::wl_touch::Event {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) struct OnOutput(pub Entity);
+
+/// Outputs a surface has entered and not left, in the order entered.
+struct EnteredOutputs(Vec<Entity>);
+
+fn put_on_output<S: X11Selection>(
+    target: Entity,
+    output_entity: Entity,
+    state: &mut InnerServerState<S>,
+    connection: &mut impl XConnection,
+) {
+    let on_output = OnOutput(output_entity);
+    {
+        let Ok(data) = state.world.entity(target) else {
+            return;
+        };
+        let Ok(output_data) = state.world.entity(output_entity) else {
+            return;
+        };
+        let mut query = data.query::<(&x::Window, &mut WindowData)>();
+        if let Some((window, win_data)) = query.get() {
+            let Some(dimensions) = output_data.get::<&OutputDimensions>() else {
+                return;
+            };
+            win_data.update_output_offset(
+                *window,
+                WindowOutputOffset {
+                    x: dimensions.x - state.global_output_offset.x.value,
+                    y: dimensions.y - state.global_output_offset.y.value,
+                },
+                connection,
+            );
+            if state.last_focused_toplevel == Some(*window) {
+                let output = get_output_name(Some(&on_output), &state.world);
+                debug!("focused window changed outputs - resetting primary output");
+                connection.focus_window(*window, output);
+            }
+
+            if state.fractional_scale.is_none() {
+                let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
+                data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
+                drop(query);
+                update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
+            } else {
+                let scale = data.get::<&SurfaceScaleFactor>().unwrap();
+                if update_output_scale(
+                    state.world.query_one(on_output.0).unwrap(),
+                    OutputScaleFactor::Fractional(scale.0),
+                ) {
+                    state.updated_outputs.push(on_output.0);
+                }
+            }
+        }
+    }
+    drop(state.world.insert_one(target, on_output));
+}
 struct OutputName(String);
 fn get_output_name(output: Option<&OnOutput>, world: &World) -> Option<String> {
     output.map(|o| world.get::<&OutputName>(o.0).unwrap().0.clone())
