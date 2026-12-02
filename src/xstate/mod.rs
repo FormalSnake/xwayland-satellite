@@ -984,6 +984,8 @@ impl XState {
             server_state.set_win_hints(window, hints);
         }
 
+        server_state.set_randr_emulation(window, self.get_randr_emulation(window)?);
+
         let transient_for = self.get_transient_for(window)?;
         let override_redirect = self.get_override_redirect(window)?;
         server_state.set_override_redirect(window, override_redirect);
@@ -1140,6 +1142,21 @@ impl XState {
         PropertyCookieWrapper::new(&self.connection, cookie).resolve(resolver)
     }
 
+    fn get_randr_emulation(&self, window: x::Window) -> XResult<Vec<EmulatedMode>> {
+        // Xwayland writes 4 values per output and keeps at most 16 emulated modes
+        // per client (XWL_CLIENT_MAX_EMULATED_MODES).
+        let cookie = self.get_property_cookie(
+            window,
+            self.atoms.randr_emu_monitor_rects,
+            x::ATOM_CARDINAL,
+            64,
+        );
+        let resolver = |reply: x::GetPropertyReply| EmulatedMode::from_property(reply.value());
+        PropertyCookieWrapper::new(&self.connection, cookie)
+            .resolve(resolver)
+            .map(Option::unwrap_or_default)
+    }
+
     fn get_net_wm_state(&self, window: x::Window) -> XResult<Option<Vec<x::Atom>>> {
         let cookie = self.get_property_cookie(window, self.atoms.net_wm_state, x::ATOM_ATOM, 10);
         let resolver = |reply: x::GetPropertyReply| reply.value::<x::Atom>().to_vec();
@@ -1190,6 +1207,15 @@ impl XState {
         server_state: &mut super::RealServerState,
     ) {
         if self.handle_selection_property_change(&event) {
+            return;
+        }
+        if event.atom() == self.atoms.randr_emu_monitor_rects {
+            let modes = if event.state() == x::Property::Delete {
+                Vec::new()
+            } else {
+                unwrap_or_skip_bad_window_ret!(self.get_randr_emulation(event.window()))
+            };
+            server_state.set_randr_emulation(event.window(), modes);
             return;
         }
         if event.state() == x::Property::Delete {
@@ -1284,6 +1310,7 @@ xcb::atoms_struct! {
         primary => b"PRIMARY" only_if_exists = false,
         primary_targets => b"_primary_targets" only_if_exists = false,
         moveresize => b"_NET_WM_MOVERESIZE" only_if_exists = false,
+        randr_emu_monitor_rects => b"_XWAYLAND_RANDR_EMU_MONITOR_RECTS" only_if_exists = false,
     }
 }
 
@@ -1312,6 +1339,30 @@ pub struct WindowDims {
     pub y: i16,
     pub width: u16,
     pub height: u16,
+}
+
+/// One entry of `_XWAYLAND_RANDR_EMU_MONITOR_RECTS`: the origin of an output
+/// and the mode Xwayland pretends that output has for the window's client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EmulatedMode {
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl EmulatedMode {
+    fn from_property(data: &[u32]) -> Vec<Self> {
+        data.chunks_exact(4)
+            .filter(|rect| rect[2] > 0 && rect[3] > 0)
+            .map(|rect| Self {
+                x: rect[0] as i32,
+                y: rect[1] as i32,
+                width: rect[2].min(u16::MAX as u32) as u16,
+                height: rect[3].min(u16::MAX as u32) as u16,
+            })
+            .collect()
+    }
 }
 
 bitflags! {
@@ -1547,7 +1598,9 @@ impl WindowRoleHeuristics {
             .wm_window_role
             .as_deref()
             .is_some_and(|role| role.contains("task_dialog") || role.contains("pop-up"));
-        self.window_types.iter().any(|ty| floating_types.contains(ty))
+        self.window_types
+            .iter()
+            .any(|ty| floating_types.contains(ty))
             || self.modal
             || self.has_transient_for
             || role_floats

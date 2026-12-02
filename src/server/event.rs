@@ -364,21 +364,35 @@ impl SurfaceEvents {
         drop(xdg);
 
         if let Some(pending) = pending {
-            let mut query = data.query::<(&SurfaceScaleFactor, &x::Window, &mut WindowData)>();
-            let (scale_factor, window, window_data) = query.get().unwrap();
+            let mut query = data.query::<(
+                &SurfaceScaleFactor,
+                &x::Window,
+                &mut WindowData,
+                &SurfaceRole,
+            )>();
+            let (scale_factor, window, window_data, role) = query.get().unwrap();
 
             let window = *window;
             let x = (pending.x.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.x;
             let y = (pending.y.max(0) as f64 * scale_factor.0) as i32 + window_data.output_offset.y;
-            let width = if pending.width > 0 {
-                (pending.width as f64 * scale_factor.0) as u16
-            } else {
-                window_data.attrs.dims.width
+            let emulated_mode = match role {
+                SurfaceRole::Toplevel(Some(toplevel)) => toplevel.emulated_mode(window_data),
+                _ => None,
             };
-            let height = if pending.height > 0 {
-                (pending.height as f64 * scale_factor.0) as u16
+            let (width, height) = if let Some(mode) = emulated_mode {
+                mode
             } else {
-                window_data.attrs.dims.height
+                let width = if pending.width > 0 {
+                    (pending.width as f64 * scale_factor.0) as u16
+                } else {
+                    window_data.attrs.dims.width
+                };
+                let height = if pending.height > 0 {
+                    (pending.height as f64 * scale_factor.0) as u16
+                } else {
+                    window_data.attrs.dims.height
+                };
+                (width, height)
             };
             debug!(
                 "configuring {} ({window:?}): {x}x{y}, {width}x{height}",
@@ -455,6 +469,10 @@ impl SurfaceEvents {
                         if let Some(decorations) = toplevel.decoration.satellite.as_mut() {
                             decorations.handle_fullscreen(toplevel.fullscreen);
                         }
+                    }
+
+                    if width > 0 && height > 0 {
+                        toplevel.configured_size = (width, height);
                     }
 
                     let prev_max = toplevel.maximized;
@@ -536,6 +554,36 @@ impl SurfaceEvents {
     }
 }
 
+/// X pixels per unit of the compositor's surface coordinates on an Xwayland
+/// surface, per axis. They differ from the scale factor while the surface is
+/// stretched over an emulated RandR mode.
+fn input_scale(world: &World, surface: Entity) -> Option<(f64, f64)> {
+    let mut query = world
+        .query_one::<(
+            &SurfaceScaleFactor,
+            Option<&WindowData>,
+            Option<&SurfaceRole>,
+        )>(surface)
+        .ok()?;
+    let (scale, window, role) = query.get()?;
+    if let (Some(window), Some(SurfaceRole::Toplevel(Some(toplevel)))) = (window, role) {
+        if toplevel.emulated_mode(window).is_some() {
+            let (width, height) = toplevel.configured_size;
+            return Some((
+                window.attrs.dims.width as f64 / width as f64,
+                window.attrs.dims.height as f64 / height as f64,
+            ));
+        }
+    }
+    Some((scale.0, scale.0))
+}
+
+#[derive(Clone, Copy)]
+struct InputScale {
+    x: f64,
+    y: f64,
+}
+
 pub(super) fn update_surface_viewport(
     world: &World,
     mut surface_query: hecs::QueryOne<(
@@ -550,10 +598,29 @@ pub(super) fn update_surface_viewport(
     let dims = &window_data.attrs.dims;
     let size_hints = &window_data.attrs.size_hints;
 
-    let width = (dims.width as f64 / scale_factor.0).ceil() as i32;
-    let mut height = dims.height;
-    if let Some(SurfaceRole::Toplevel(Some(toplevel))) = role {
-        if let Some(d) = &toplevel.decoration.satellite {
+    let mut toplevel_data = match &mut role {
+        Some(SurfaceRole::Toplevel(Some(data))) => Some(data),
+        _ => None,
+    };
+    if let Some(toplevel) = toplevel_data
+        .as_ref()
+        .filter(|toplevel| toplevel.emulated_mode(window_data).is_some())
+    {
+        let (width, height) = toplevel.configured_size;
+        viewport.set_destination(width, height);
+        debug!(
+            "{} viewport: {width}x{height} from {}x{}",
+            surface.id(),
+            dims.width,
+            dims.height
+        );
+    } else {
+        let width = (dims.width as f64 / scale_factor.0).ceil() as i32;
+        let mut height = dims.height;
+        if let Some(d) = toplevel_data
+            .as_ref()
+            .and_then(|d| d.decoration.satellite.as_ref())
+        {
             let surface_width = (dims.width as f64 / scale_factor.0) as i32;
             if d.will_draw_decorations(surface_width) {
                 height = height
@@ -563,23 +630,19 @@ pub(super) fn update_surface_viewport(
                     .max(DecorationsDataSatellite::TITLEBAR_HEIGHT as u16);
             }
         }
-    }
-    let height = (height as f64 / scale_factor.0).ceil() as i32;
-    if width > 0 && height > 0 {
-        viewport.set_destination(width, height);
-    }
+        let height = (height as f64 / scale_factor.0).ceil() as i32;
+        if width > 0 && height > 0 {
+            viewport.set_destination(width, height);
+        }
 
-    let mut toplevel_data = match &mut role {
-        Some(SurfaceRole::Toplevel(Some(data))) => Some(data),
-        _ => None,
-    };
-    if let Some(d) = toplevel_data
-        .as_mut()
-        .and_then(|d| d.decoration.satellite.as_deref_mut())
-    {
-        d.draw_decorations(world, width, scale_factor.0 as f32);
+        if let Some(d) = toplevel_data
+            .as_mut()
+            .and_then(|d| d.decoration.satellite.as_deref_mut())
+        {
+            d.draw_decorations(world, width, scale_factor.0 as f32);
+        }
+        debug!("{} viewport: {width}x{height}", surface.id());
     }
-    debug!("{} viewport: {width}x{height}", surface.id());
 
     if let Some(hints) = size_hints {
         if let Some(data) = toplevel_data {
@@ -729,12 +792,16 @@ impl Event for client::wl_pointer::Event {
                 };
 
                 let server = state.world.get::<&WlPointer>(target).unwrap();
-                cmd.insert(target, (*scale,));
+                let (scale_x, scale_y) = input_scale(&state.world, surface_entity.unwrap())
+                    .unwrap_or((scale.0, scale.0));
 
                 let surface_is_popup = matches!(role, SurfaceRole::Popup(_));
                 let mut do_enter = || {
-                    debug!("pointer entering {} ({serial} {})", surface.id(), scale.0);
-                    server.enter(serial, surface, surface_x * scale.0, surface_y * scale.0);
+                    debug!(
+                        "pointer entering {} ({serial} {scale_x}x{scale_y})",
+                        surface.id()
+                    );
+                    server.enter(serial, surface, surface_x * scale_x, surface_y * scale_y);
                     connection.raise_to_top(*window);
                     if !surface_is_popup {
                         state.last_hovered = Some(*window);
@@ -804,27 +871,32 @@ impl Event for client::wl_pointer::Event {
                 if !handle_pending_enter(target, state, "motion") {
                     return;
                 }
-                {
+                let surface_entity = {
                     let Ok(surface) = state.world.get::<&CurrentSurface>(target) else {
                         warn!("could not motion on surface: stale surface");
                         return;
                     };
-                    if let CurrentSurface::Decoration(parent) = &*surface {
-                        decoration::handle_pointer_motion(state, *parent, surface_x, surface_y);
-                        return;
+                    match *surface {
+                        CurrentSurface::Decoration(parent) => {
+                            drop(surface);
+                            decoration::handle_pointer_motion(state, parent, surface_x, surface_y);
+                            return;
+                        }
+                        CurrentSurface::Xwayland(entity) => entity,
                     }
-                }
-                let (server, scale) = state
+                };
+                let Some((scale_x, scale_y)) = input_scale(&state.world, surface_entity) else {
+                    warn!("could not motion on surface: stale surface");
+                    return;
+                };
+                let x = surface_x * scale_x;
+                let y = surface_y * scale_y;
+                trace!(target: "pointer_position", "pointer motion {x} {y}");
+                state
                     .world
-                    .query_one_mut::<(&WlPointer, &SurfaceScaleFactor)>(target)
-                    .unwrap();
-                trace!(
-                    target: "pointer_position",
-                    "pointer motion {} {}",
-                    surface_x * scale.0,
-                    surface_y * scale.0
-                );
-                server.motion(time, surface_x * scale.0, surface_y * scale.0);
+                    .get::<&WlPointer>(target)
+                    .unwrap()
+                    .motion(time, x, y);
             }
             Self::Button {
                 serial,
@@ -1038,10 +1110,18 @@ impl Event for client::wl_touch::Event {
                     if let Some((s_surface, s_factor, window)) =
                         s_query.as_mut().and_then(|q| q.get())
                     {
-                        cmd.insert_one(target, *s_factor);
+                        let (scale_x, scale_y) = input_scale(world, s_entity.unwrap())
+                            .unwrap_or((s_factor.0, s_factor.0));
+                        cmd.insert_one(
+                            target,
+                            InputScale {
+                                x: scale_x,
+                                y: scale_y,
+                            },
+                        );
                         connection.raise_to_top(*window);
                         let touch = world.get::<&WlTouch>(target).unwrap();
-                        touch.down(serial, time, s_surface, id, x * s_factor.0, y * s_factor.0);
+                        touch.down(serial, time, s_surface, id, x * scale_x, y * scale_y);
                     } else if let Some(&DecorationMarker { parent }) = surface.data() {
                         drop(s_query);
                         let seat = {
@@ -1056,13 +1136,12 @@ impl Event for client::wl_touch::Event {
                 cmd.run_on(&mut state.world);
             }
             Self::Motion { time, id, x, y } => {
-                let Ok((touch, scale)) = state
-                    .world
-                    .query_one_mut::<(&WlTouch, &SurfaceScaleFactor)>(target)
+                let Ok((touch, scale)) =
+                    state.world.query_one_mut::<(&WlTouch, &InputScale)>(target)
                 else {
                     return;
                 };
-                touch.motion(time, id, x * scale.0, y * scale.0);
+                touch.motion(time, id, x * scale.x, y * scale.y);
             }
             _ => {
                 let touch = state.world.get::<&WlTouch>(target).unwrap();

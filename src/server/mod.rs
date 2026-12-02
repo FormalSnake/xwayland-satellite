@@ -9,7 +9,8 @@ mod tests;
 
 use self::event::*;
 use crate::xstate::{
-    Decorations, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName, WmNormalHints,
+    Decorations, EmulatedMode, MoveResizeDirection, WindowDims, WindowRole, WmHints, WmName,
+    WmNormalHints,
 };
 use crate::{X11Selection, XConnection, timespec_from_millis};
 use clientside::MyWorld;
@@ -117,6 +118,7 @@ struct WindowAttributes {
     decorations: Option<Decorations>,
     transient_for: Option<x::Window>,
     suggests_float: bool,
+    emulated_modes: Vec<EmulatedMode>,
 }
 
 impl WindowAttributes {
@@ -246,7 +248,26 @@ struct ToplevelData {
     xdg: XdgSurfaceData,
     fullscreen: bool,
     maximized: bool,
+    /// The last size the compositor configured, in its own coordinates.
+    configured_size: (i32, i32),
     decoration: decoration::DecorationsData,
+}
+
+impl ToplevelData {
+    /// The size Xwayland emulates for `window`'s client on the output it is
+    /// fullscreen on, which the X window takes while the surface is scaled up
+    /// to `configured_size`.
+    fn emulated_mode(&self, window: &WindowData) -> Option<(u16, u16)> {
+        if !self.fullscreen || self.configured_size.0 <= 0 || self.configured_size.1 <= 0 {
+            return None;
+        }
+        window
+            .attrs
+            .emulated_modes
+            .iter()
+            .find(|mode| mode.x == window.output_offset.x && mode.y == window.output_offset.y)
+            .map(|mode| (mode.width, mode.height))
+    }
 }
 
 #[derive(Debug)]
@@ -946,7 +967,11 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             return;
         };
 
-        self.world.get::<&mut WindowData>(id).unwrap().attrs.suggests_float = suggests_float;
+        self.world
+            .get::<&mut WindowData>(id)
+            .unwrap()
+            .attrs
+            .suggests_float = suggests_float;
     }
 
     pub fn set_float_hints(&mut self, float_hints: Option<crate::FloatHints>) {
@@ -1272,6 +1297,58 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
                 }
             }
         });
+    }
+
+    pub fn set_randr_emulation(&mut self, window: x::Window, modes: Vec<EmulatedMode>) {
+        let Some(entity) = self.windows.get(&window).copied() else {
+            return;
+        };
+        let Ok(mut query) = self.world.query_one::<(
+            &mut WindowData,
+            Option<&SurfaceRole>,
+            Option<&SurfaceScaleFactor>,
+        )>(entity) else {
+            return;
+        };
+        let Some((data, role, scale)) = query.get() else {
+            return;
+        };
+        if data.attrs.emulated_modes == modes {
+            return;
+        }
+        debug!("{window:?} emulates RandR modes {modes:?}");
+        data.attrs.emulated_modes = modes;
+
+        let (Some(SurfaceRole::Toplevel(Some(toplevel))), Some(scale)) = (role, scale) else {
+            return;
+        };
+        let (configured_width, configured_height) = toplevel.configured_size;
+        if !toplevel.fullscreen
+            || !toplevel.xdg.configured
+            || configured_width <= 0
+            || configured_height <= 0
+        {
+            return;
+        }
+        let (width, height) = toplevel.emulated_mode(data).unwrap_or((
+            (configured_width as f64 * scale.0) as u16,
+            (configured_height as f64 * scale.0) as u16,
+        ));
+        data.attrs.dims = WindowDims {
+            x: data.output_offset.x as i16,
+            y: data.output_offset.y as i16,
+            width,
+            height,
+        };
+        let pending = PendingSurfaceState {
+            x: data.output_offset.x,
+            y: data.output_offset.y,
+            width: width as _,
+            height: height as _,
+        };
+        drop(query);
+        self.world.insert_one(entity, pending).unwrap();
+        update_surface_viewport(&self.world, self.world.query_one(entity).unwrap());
     }
 
     pub fn set_maximized(&mut self, window: x::Window, state: super::xstate::SetState) {
@@ -1661,6 +1738,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel,
             fullscreen: false,
             maximized: false,
+            configured_size: (0, 0),
             decoration: DecorationsData {
                 wl: wl_decoration,
                 satellite: sat_decoration,

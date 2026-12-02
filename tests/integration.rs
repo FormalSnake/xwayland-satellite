@@ -2586,3 +2586,157 @@ fn float_hints_reach_the_compositor() {
     // xdg_toplevel; only the hint says it floats.
     assert_eq!(float_hint(&mut connection, dialog), Some(true));
 }
+
+#[test]
+fn randr_mode_emulation() {
+    let mut f = Fixture::new();
+    let mut connection = Connection::new(&f.display);
+    let output = f.create_output(0, 0);
+
+    let window = connection.generate_id();
+    connection
+        .send_and_check_request(&x::CreateWindow {
+            depth: 0,
+            wid: window,
+            parent: connection.root,
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+            border_width: 0,
+            class: x::WindowClass::InputOutput,
+            visual: connection.visual,
+            // Painted, so Xwayland commits a buffer of each size the window takes.
+            value_list: &[x::Cw::BackPixel(0xff0000)],
+        })
+        .unwrap();
+    let surface = f.map_as_toplevel(&mut connection, window);
+    f.testwl.move_surface_to_output(surface, &output);
+    f.testwl.configure_toplevel(
+        surface,
+        1000,
+        1000,
+        vec![
+            xdg_toplevel::State::Fullscreen,
+            xdg_toplevel::State::Activated,
+        ],
+    );
+    f.wait_and_dispatch();
+
+    let wait_for = |f: &mut Fixture, connection: &Connection, width: u16, height: u16| {
+        let start = Instant::now();
+        loop {
+            f.testwl.dispatch();
+            let geometry = connection.get_reply(&x::GetGeometry {
+                drawable: x::Drawable::Window(window),
+            });
+            let buffer = f
+                .testwl
+                .get_surface_data(surface)
+                .unwrap()
+                .buffer
+                .as_ref()
+                .map(|buffer| f.testwl.get_buffer_dimensions(buffer));
+            let done = (geometry.width(), geometry.height()) == (width, height)
+                && buffer.is_some_and(|b| (b.x, b.y) == (width as i32, height as i32));
+            if done {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "window stayed {}x{} with buffer {buffer:?}, expected {width}x{height}",
+                geometry.width(),
+                geometry.height()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let viewport = |f: &Fixture| {
+        let data = f.testwl.get_surface_data(surface).unwrap();
+        let viewport = data.viewport.as_ref().expect("Missing viewport");
+        (viewport.width, viewport.height)
+    };
+    wait_for(&mut f, &connection, 1000, 1000);
+    assert_eq!(viewport(&f), (1000, 1000));
+
+    connection.get_reply(&xcb::randr::QueryVersion {
+        major_version: 1,
+        minor_version: 5,
+    });
+    let resources = connection.get_reply(&xcb::randr::GetScreenResources {
+        window: connection.root,
+    });
+    let randr_output = resources.outputs()[0];
+    let output_info = connection.get_reply(&xcb::randr::GetOutputInfo {
+        output: randr_output,
+        config_timestamp: resources.config_timestamp(),
+    });
+    let crtc = output_info.crtc();
+    let crtc_info = connection.get_reply(&xcb::randr::GetCrtcInfo {
+        crtc,
+        config_timestamp: resources.config_timestamp(),
+    });
+    assert_eq!((crtc_info.width(), crtc_info.height()), (1000, 1000));
+    let mode_800x600 = output_info
+        .modes()
+        .iter()
+        .copied()
+        .find(|mode| {
+            resources.modes().iter().any(|info| {
+                info.id == mode.resource_id() && (info.width, info.height) == (800, 600)
+            })
+        })
+        .expect("Xwayland offers no 800x600 mode");
+
+    let set_mode = |connection: &Connection, mode: xcb::randr::Mode| {
+        let reply = connection.get_reply(&xcb::randr::SetCrtcConfig {
+            crtc,
+            timestamp: x::CURRENT_TIME,
+            config_timestamp: resources.config_timestamp(),
+            x: 0,
+            y: 0,
+            mode,
+            rotation: xcb::randr::Rotation::ROTATE_0,
+            outputs: &[randr_output],
+        });
+        assert_eq!(reply.status(), xcb::randr::SetConfig::Success);
+    };
+    let emulation_rects = |connection: &Connection| {
+        let atom = connection.get_reply(&x::InternAtom {
+            only_if_exists: false,
+            name: b"_XWAYLAND_RANDR_EMU_MONITOR_RECTS",
+        });
+        connection
+            .get_reply(&x::GetProperty {
+                delete: false,
+                window,
+                property: atom.atom(),
+                r#type: x::ATOM_CARDINAL,
+                long_offset: 0,
+                long_length: 64,
+            })
+            .value::<u32>()
+            .to_vec()
+    };
+
+    set_mode(&connection, mode_800x600);
+    assert_eq!(emulation_rects(&connection), [0, 0, 800, 600]);
+    wait_for(&mut f, &connection, 800, 600);
+    // The compositor still sees a surface the size it configured.
+    assert_eq!(viewport(&f), (1000, 1000));
+
+    f.testwl.move_pointer_to(surface, 500.0, 250.0);
+    f.wait_and_dispatch();
+    let pointer = connection.get_reply(&x::QueryPointer { window });
+    assert_eq!((pointer.win_x(), pointer.win_y()), (400, 150));
+
+    set_mode(&connection, crtc_info.mode());
+    assert!(emulation_rects(&connection).is_empty());
+    wait_for(&mut f, &connection, 1000, 1000);
+    assert_eq!(viewport(&f), (1000, 1000));
+
+    f.testwl.move_pointer_to(surface, 500.0, 250.0);
+    f.wait_and_dispatch();
+    let pointer = connection.get_reply(&x::QueryPointer { window });
+    assert_eq!((pointer.win_x(), pointer.win_y()), (500, 250));
+}
