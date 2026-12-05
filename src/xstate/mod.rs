@@ -551,7 +551,7 @@ impl XState {
                     let active_win: &[x::Window] = active_win.value();
                     if active_win[0] == e.window() {
                         let restore_to = server_state.focus_restore_target();
-                        server_state.connection.focus_window(restore_to, None);
+                        server_state.connection.focus_window(restore_to);
                     }
 
                     unwrap_or_skip_bad_window_cont!(self.connection.send_and_check_request(
@@ -1866,8 +1866,8 @@ impl XConnection for RealConnection {
         self.update_net_wm_state(window, &maximized_atoms, maximized);
     }
 
-    fn focus_window(&mut self, window: x::Window, output_name: Option<String>) {
-        trace!("{window:?} {output_name:?}");
+    fn focus_window(&mut self, window: x::Window) {
+        trace!("{window:?}");
         if let Err(e) = self.connection.send_and_check_request(&x::SetInputFocus {
             focus: window,
             revert_to: x::InputFocus::None,
@@ -1893,35 +1893,6 @@ impl XConnection for RealConnection {
             data: &[WmState::Normal as u32, 0],
         }) {
             debug!("ChangeProperty failed ({window:?}: {e:?})");
-        }
-
-        if let Some(name) = output_name {
-            let Some(output) = self.outputs.get(&name).copied() else {
-                warn!("Couldn't find output {name}, primary output will be wrong");
-                return;
-            };
-            if output == self.primary_output {
-                debug!("primary output is already {name}");
-                return;
-            }
-
-            if let Err(e) = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary { window, output })
-            {
-                warn!("Couldn't set output {name} as primary: {e:?}");
-            } else {
-                debug!("set {name} as primary output");
-                self.primary_output = output;
-            }
-        } else {
-            let _ = self
-                .connection
-                .send_and_check_request(&xcb::randr::SetOutputPrimary {
-                    window,
-                    output: Xid::none(),
-                });
-            self.primary_output = Xid::none();
         }
     }
 

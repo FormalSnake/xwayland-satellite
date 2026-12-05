@@ -424,7 +424,6 @@ pub(super) struct GlobalName(pub u32);
 
 struct FocusData {
     window: x::Window,
-    output_name: Option<String>,
     is_popup: bool,
     has_take_focus: bool,
 }
@@ -448,7 +447,7 @@ pub struct NoConnection<S: X11Selection + 'static> {
 }
 impl<S: X11Selection> XConnection for NoConnection<S> {
     type X11Selection = S;
-    fn focus_window(&mut self, _: x::Window, _: Option<String>) {
+    fn focus_window(&mut self, _: x::Window) {
         debug!("could not focus window without XWayland initialized");
     }
     fn send_take_focus(&mut self, _: x::Window) {
@@ -793,7 +792,6 @@ impl<C: XConnection> ServerState<C> {
         {
             if let Some(FocusData {
                 window,
-                output_name,
                 is_popup,
                 has_take_focus,
             }) = self.to_focus.take()
@@ -805,13 +803,13 @@ impl<C: XConnection> ServerState<C> {
                 if has_take_focus {
                     self.connection.send_take_focus(window);
                 } else {
-                    self.connection.focus_window(window, output_name);
+                    self.connection.focus_window(window);
                     if !is_popup {
                         self.last_focused_toplevel = Some(window);
                     }
                 }
             } else if self.unfocus {
-                self.connection.focus_window(x::WINDOW_NONE, None);
+                self.connection.focus_window(x::WINDOW_NONE);
             }
             self.unfocus = false;
         }
@@ -837,7 +835,11 @@ impl<C: XConnection> ServerState<C> {
                             );
                         }
                         Ok(_) => {
-                            self.queue.flush().unwrap();
+                            if let Err(e) = self.queue.flush() {
+                                error!(
+                                    "Failed to flush clientside events ({e})! Will try again later."
+                                );
+                            }
                         }
                         Err(e) => {
                             error!(
@@ -847,7 +849,7 @@ impl<C: XConnection> ServerState<C> {
                     }
                 }
                 other => {
-                    panic!("Failed flushing clientside events: {other:#?}");
+                    error!("Failed flushing clientside events: {other:#?}");
                 }
             }
         }

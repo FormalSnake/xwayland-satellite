@@ -467,7 +467,9 @@ impl<S: X11Selection> Dispatch<WlShmPool, client::wl_shm_pool::WlShmPool> for In
             }
             Request::<WlShmPool>::Destroy => {
                 c_pool.destroy();
-                state.queue.flush().unwrap();
+                if let Err(e) = state.queue.flush() {
+                    warn!("Failed to flush clientside events after destroying a shm pool: {e}");
+                }
             }
             other => warn!("unhandled shmpool request: {other:?}"),
         }

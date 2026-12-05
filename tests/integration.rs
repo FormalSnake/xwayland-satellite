@@ -1563,7 +1563,7 @@ fn close_window() {
 
 // TODO: figure out if the sleeps in this test can be dealt with...
 #[test]
-fn primary_output() {
+fn focus_leaves_the_primary_output_alone() {
     let mut f = Fixture::new_preset(|testwl| {
         testwl.new_output(); // WL-1
         testwl.new_output(); // WL-2
@@ -1589,6 +1589,14 @@ fn primary_output() {
     let (wl_output2, output2) = it.next().expect("Couldn't find second output");
     assert_eq!(it.collect::<Vec<_>>(), vec![]);
 
+    // Set by whoever runs the session, as `xrandr --primary` would.
+    conn.inner
+        .send_and_check_request(&xcb::randr::SetOutputPrimary {
+            window: conn.root,
+            output: output2,
+        })
+        .unwrap();
+
     let window1 = conn.new_window(conn.root, 0, 0, 20, 20, false);
     let surface1 = f.map_as_toplevel(&mut conn, window1);
     f.testwl.move_surface_to_output(surface1, &wl_output1);
@@ -1599,30 +1607,21 @@ fn primary_output() {
     assert_ne!(surface1, surface2);
     f.wait_and_dispatch();
 
-    f.testwl.focus_toplevel(surface1);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output1);
-
-    f.testwl.focus_toplevel(surface2);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output2);
+    for surface in [surface1, surface2, surface1] {
+        f.testwl.focus_toplevel(surface);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
+        assert_eq!(reply.output(), output2);
+    }
 
     let wl_output3 = f.create_output(24, 46);
-    f.testwl.move_surface_to_output(surface2, &wl_output3);
+    f.testwl.move_surface_to_output(surface1, &wl_output3);
     std::thread::sleep(std::time::Duration::from_millis(10));
-
     let reply = conn.get_reply(&xcb::randr::GetScreenResources { window: conn.root });
     assert_eq!(reply.outputs().len(), 3);
-    let output3 = reply
-        .outputs()
-        .iter()
-        .copied()
-        .find(|o| ![output1, output2].contains(o))
-        .unwrap();
     let reply = conn.get_reply(&xcb::randr::GetOutputPrimary { window: conn.root });
-    assert_eq!(reply.output(), output3);
+    assert_eq!(reply.output(), output2);
+    let _ = output1;
 }
 
 #[test]

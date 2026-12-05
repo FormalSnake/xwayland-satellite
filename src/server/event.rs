@@ -536,7 +536,6 @@ impl SurfaceEvents {
                         let window = *data.get::<&x::Window>().unwrap();
                         state.inner.to_focus = Some(FocusData {
                             window,
-                            output_name: None,
                             is_popup: true,
                             has_take_focus: window_data.attrs.has_take_focus,
                         });
@@ -1002,13 +1001,11 @@ impl Event for client::wl_keyboard::Event {
                 surface,
                 keys,
             } => {
-                let mut query = surface.data().copied().and_then(|key| {
-                    state
-                        .world
-                        .query_one::<(&x::Window, &WlSurface, Option<&OnOutput>)>(key)
-                        .ok()
-                });
-                let Some((window, surface, output)) = query.as_mut().and_then(|q| q.get()) else {
+                let mut query = surface
+                    .data()
+                    .copied()
+                    .and_then(|key| state.world.query_one::<(&x::Window, &WlSurface)>(key).ok());
+                let Some((window, surface)) = query.as_mut().and_then(|q| q.get()) else {
                     return;
                 };
                 state.last_kb_serial = Some((
@@ -1018,12 +1015,10 @@ impl Event for client::wl_keyboard::Event {
                         .clone(),
                     serial,
                 ));
-                let output_name = get_output_name(output, &state.world);
                 let window_data = data.get::<&WindowData>();
                 let has_take_focus = window_data.as_ref().is_some_and(|d| d.attrs.has_take_focus);
                 state.to_focus = Some(FocusData {
                     window: *window,
-                    output_name,
                     is_popup: false,
                     has_take_focus,
                 });
@@ -1192,12 +1187,6 @@ fn put_on_output<S: X11Selection>(
                 },
                 connection,
             );
-            if state.last_focused_toplevel == Some(*window) {
-                let output = get_output_name(Some(&on_output), &state.world);
-                debug!("focused window changed outputs - resetting primary output");
-                connection.focus_window(*window, output);
-            }
-
             if state.fractional_scale.is_none() {
                 let output_scale = output_data.get::<&OutputScaleFactor>().unwrap().get();
                 data.get::<&mut SurfaceScaleFactor>().unwrap().0 = output_scale;
@@ -1215,10 +1204,6 @@ fn put_on_output<S: X11Selection>(
         }
     }
     drop(state.world.insert_one(target, on_output));
-}
-struct OutputName(String);
-fn get_output_name(output: Option<&OnOutput>, world: &World) -> Option<String> {
-    output.map(|o| world.get::<&OutputName>(o.0).unwrap().0.clone())
 }
 
 #[derive(Copy, Clone, PartialEq, Debug)]
@@ -1565,12 +1550,7 @@ impl OutputEvent {
                 }
             }
             Event::Name { name } => {
-                state
-                    .world
-                    .get::<&WlOutput>(target)
-                    .unwrap()
-                    .name(name.clone());
-                state.world.insert(target, (OutputName(name),)).unwrap();
+                state.world.get::<&WlOutput>(target).unwrap().name(name);
             }
             _ => simple_event_shunt! {
                 state.world.get::<&WlOutput>(target).unwrap(),

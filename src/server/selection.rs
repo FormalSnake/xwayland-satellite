@@ -158,10 +158,20 @@ impl<T: SelectionType> ForeignSelection<T> {
         mime_type: String,
         state: &ServerState<impl XConnection>,
     ) -> Vec<u8> {
-        let mut pipe = T::receive_offer(&self.inner, mime_type).unwrap();
-        state.queue.flush().unwrap();
         let mut data = Vec::new();
-        pipe.read_to_end(&mut data).unwrap();
+        let mut pipe = match T::receive_offer(&self.inner, mime_type) {
+            Ok(pipe) => pipe,
+            Err(e) => {
+                warn!("Failed to receive a selection offer: {e:?}");
+                return data;
+            }
+        };
+        if let Err(e) = state.queue.flush() {
+            warn!("Failed to flush clientside events for a selection offer: {e}");
+        }
+        if let Err(e) = pipe.read_to_end(&mut data) {
+            warn!("Failed to read a selection offer: {e}");
+        }
         data
     }
 }

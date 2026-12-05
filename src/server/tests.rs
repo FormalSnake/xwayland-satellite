@@ -295,7 +295,7 @@ impl super::XConnection for FakeXConnection {
     }
 
     #[track_caller]
-    fn focus_window(&mut self, window: Window, _output_name: Option<String>) {
+    fn focus_window(&mut self, window: Window) {
         assert!(
             self.windows.contains_key(&window),
             "Unknown window: {window:?}"
