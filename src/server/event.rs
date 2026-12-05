@@ -1193,12 +1193,24 @@ fn put_on_output<S: X11Selection>(
                 drop(query);
                 update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
             } else {
-                let scale = data.get::<&SurfaceScaleFactor>().unwrap();
+                // The compositor's preferred scale for the surface follows
+                // only once it has drawn it there; until then a configure
+                // would be sized at the output it left.
+                let known = dimensions.x_scale();
+                if let Some(scale) = known {
+                    data.get::<&mut SurfaceScaleFactor>().unwrap().0 = scale;
+                }
+                let scale = data.get::<&SurfaceScaleFactor>().unwrap().0;
                 if update_output_scale(
                     state.world.query_one(on_output.0).unwrap(),
-                    OutputScaleFactor::Fractional(scale.0),
+                    OutputScaleFactor::Fractional(scale),
                 ) {
                     state.updated_outputs.push(on_output.0);
+                }
+                if known.is_some() {
+                    drop(dimensions);
+                    drop(query);
+                    update_surface_viewport(&state.world, state.world.query_one(target).unwrap());
                 }
             }
         }
@@ -1264,6 +1276,22 @@ pub(super) struct OutputDimensions {
     pub width: i32,
     pub height: i32,
     rotated_90: bool,
+    /// The compositor's size for it, from xdg-output.
+    logical: Option<(i32, i32)>,
+}
+
+impl OutputDimensions {
+    /// How many X pixels one of the compositor's logical pixels is on this
+    /// output: its mode over its logical size.
+    pub fn x_scale(&self) -> Option<f64> {
+        let (w, _) = self.logical.filter(|(w, h)| *w > 0 && *h > 0)?;
+        let mode_w = if self.rotated_90 {
+            self.height
+        } else {
+            self.width
+        };
+        (mode_w > 0).then(|| f64::from(mode_w) / f64::from(w))
+    }
 }
 
 impl Default for OutputDimensions {
@@ -1282,6 +1310,7 @@ impl Default for OutputDimensions {
             width: 0,
             height: 0,
             rotated_90: false,
+            logical: None,
         }
     }
 }
@@ -1583,13 +1612,14 @@ impl OutputEvent {
                         );
                 }
             }
-            Event::LogicalSize { .. } => {
+            Event::LogicalSize { width, height } => {
                 let Ok((xdg, dimensions)) = state
                     .world
-                    .query_one_mut::<(&XdgOutputServer, &OutputDimensions)>(target)
+                    .query_one_mut::<(&XdgOutputServer, &mut OutputDimensions)>(target)
                 else {
                     return;
                 };
+                dimensions.logical = Some((width, height));
                 if dimensions.rotated_90 {
                     xdg.logical_size(dimensions.height, dimensions.width);
                 } else {

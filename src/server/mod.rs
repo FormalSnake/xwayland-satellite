@@ -1288,17 +1288,92 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
 
     pub fn set_fullscreen(&mut self, window: x::Window, state: super::xstate::SetState) {
         use crate::xstate::SetState;
+        let output = self
+            .windows
+            .get(&window)
+            .copied()
+            .and_then(|entity| self.window_output(entity))
+            .and_then(|output| {
+                self.world
+                    .get::<&client::wl_output::WlOutput>(output)
+                    .ok()
+                    .map(|output| (*output).clone())
+            });
+        let output = output.as_ref();
         self.with_toplevel(window, "set fullscreen on", |toplevel| match state {
-            SetState::Add => toplevel.toplevel.set_fullscreen(None),
+            SetState::Add => toplevel.toplevel.set_fullscreen(output),
             SetState::Remove => toplevel.toplevel.unset_fullscreen(),
             SetState::Toggle => {
                 if toplevel.fullscreen {
                     toplevel.toplevel.unset_fullscreen()
                 } else {
-                    toplevel.toplevel.set_fullscreen(None)
+                    toplevel.toplevel.set_fullscreen(output)
                 }
             }
         });
+    }
+
+    /// The output an X window is on: the one its surface was put on, else
+    /// the one its rect in X's root lies on most.
+    fn window_output(&self, entity: Entity) -> Option<Entity> {
+        if let Ok(on) = self.world.get::<&OnOutput>(entity) {
+            return Some(on.0);
+        }
+        let dims = self.world.get::<&WindowData>(entity).ok()?.attrs.dims;
+        self.declared_output(dims)
+    }
+
+    /// The output an X rect lies on most. Wine places a game's window on the
+    /// monitor it runs on, and keeps it fullscreen only at that monitor's
+    /// rect.
+    fn declared_output(&self, dims: WindowDims) -> Option<Entity> {
+        let (x, y) = (i32::from(dims.x), i32::from(dims.y));
+        let (right, bottom) = (x + i32::from(dims.width), y + i32::from(dims.height));
+        self.world
+            .query::<&OutputDimensions>()
+            .with::<&client::wl_output::WlOutput>()
+            .iter()
+            .filter_map(|(entity, output)| {
+                let ox = output.x - self.global_output_offset.x.value;
+                let oy = output.y - self.global_output_offset.y.value;
+                let w = (right.min(ox + output.width) - x.max(ox)).max(0);
+                let h = (bottom.min(oy + output.height) - y.max(oy)).max(0);
+                let area = i64::from(w) * i64::from(h);
+                (area > 0).then_some((entity, area))
+            })
+            .max_by_key(|(_, area)| *area)
+            .map(|(entity, _)| entity)
+    }
+
+    /// Before the compositor puts a new toplevel on any output, its X window
+    /// stays on the output it lies on: configures are placed at that
+    /// output's origin and sized at its scale.
+    fn assume_output(&mut self, entity: Entity, output: Entity) {
+        if self.world.get::<&OnOutput>(entity).is_ok() {
+            return;
+        }
+        let Ok(dimensions) = self.world.get::<&OutputDimensions>(output) else {
+            return;
+        };
+        let offset = WindowOutputOffset {
+            x: dimensions.x - self.global_output_offset.x.value,
+            y: dimensions.y - self.global_output_offset.y.value,
+        };
+        // Without fractional scale a surface takes its output's integer
+        // scale once it is put on it, as before.
+        let scale = self
+            .fractional_scale
+            .as_ref()
+            .and_then(|_| dimensions.x_scale());
+        drop(dimensions);
+        if let Ok(mut data) = self.world.get::<&mut WindowData>(entity) {
+            data.output_offset = offset;
+        }
+        if let (Some(scale), Ok(mut factor)) =
+            (scale, self.world.get::<&mut SurfaceScaleFactor>(entity))
+        {
+            factor.0 = scale;
+        }
     }
 
     pub fn set_randr_emulation(&mut self, window: x::Window, modes: Vec<EmulatedMode>) {
@@ -1547,7 +1622,8 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
     fn create_role_window(&mut self, window: x::Window, entity: Entity) -> bool {
         let xdg_surface;
         let mut popup_for = None;
-        let mut fullscreen = false;
+        let fullscreen;
+        let declared;
         let splash;
 
         {
@@ -1564,13 +1640,26 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             }
             splash = window_data.attrs.role == WindowRole::Splash;
 
-            let (width, height) = (window_data.attrs.dims.width, window_data.attrs.dims.height);
-            for (_, dimensions) in self.world.query::<&OutputDimensions>().iter() {
-                if dimensions.width == width as i32 && dimensions.height == height as i32 {
-                    fullscreen = true;
-                    popup_for = None;
-                    break;
-                }
+            let dims = window_data.attrs.dims;
+            declared = self.declared_output(dims);
+            let sized = |output: &OutputDimensions| {
+                output.width == i32::from(dims.width) && output.height == i32::from(dims.height)
+            };
+            fullscreen = declared
+                .filter(|output| {
+                    self.world
+                        .get::<&OutputDimensions>(*output)
+                        .is_ok_and(|output| sized(&output))
+                })
+                .or_else(|| {
+                    self.world
+                        .query::<&OutputDimensions>()
+                        .iter()
+                        .find(|(_, output)| sized(output))
+                        .map(|(entity, _)| entity)
+                });
+            if fullscreen.is_some() {
+                popup_for = None;
             }
         }
 
@@ -1578,6 +1667,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             let data = self.create_popup(entity, xdg_surface, parent);
             (SurfaceRole::Popup(Some(data)), false)
         } else {
+            if let Some(output) = fullscreen.or(declared) {
+                self.assume_output(entity, output);
+            }
             let data = self.create_toplevel(entity, xdg_surface, fullscreen, splash);
             (SurfaceRole::Toplevel(Some(data)), true)
         };
@@ -1606,7 +1698,7 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
         &mut self,
         entity: Entity,
         xdg: XdgSurface,
-        fullscreen: bool,
+        fullscreen: Option<Entity>,
         splash: bool,
     ) -> ToplevelData {
         let window = self.world.get::<&WindowData>(entity).unwrap();
@@ -1655,8 +1747,9 @@ impl<S: X11Selection + 'static> InnerServerState<S> {
             toplevel.set_title(title.name().to_string());
         }
 
-        if fullscreen {
-            toplevel.set_fullscreen(None);
+        if let Some(output) = fullscreen {
+            let output = self.world.get::<&client::wl_output::WlOutput>(output).ok();
+            toplevel.set_fullscreen(output.as_deref());
         }
 
         let wl_decoration = self.decoration_manager.as_ref().map(|decoration_manager| {

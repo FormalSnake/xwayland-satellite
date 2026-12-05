@@ -2525,6 +2525,121 @@ fn tablet_smoke_test() {
     )
 }
 
+/// Two outputs, the second at 1.25: its X rect is its mode, 2000x2000 at
+/// x 1000, its compositor size 1600x1600.
+fn desk_and_scaled(
+    f: &mut TestFixture<FakeXConnection>,
+) -> (
+    wayland_server::protocol::wl_output::WlOutput,
+    wayland_server::protocol::wl_output::WlOutput,
+) {
+    let man = f.enable_xdg_output();
+    let (desk_obj, desk) = f.new_output(0, 0);
+    f.create_xdg_output(&man, desk_obj.obj.clone());
+    f.testwl.move_xdg_output(&desk, 0, 0);
+    let (scaled_obj, scaled) = f.new_output(1000, 0);
+    f.create_xdg_output(&man, scaled_obj.obj.clone());
+    f.testwl.move_xdg_output(&scaled, 1000, 0);
+    f.testwl.scale_output(&scaled, (2000, 2000), (1600, 1600));
+    f.run();
+    f.run();
+    (desk, scaled)
+}
+
+/// A window at an output's X rect is fullscreen on that output from its
+/// first request, and the compositor's size for it there comes back as that
+/// X rect, never sized at another output's scale or placed at its origin.
+#[test]
+fn fullscreen_on_the_output_the_window_lies_on() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let (_, scaled) = desk_and_scaled(&mut f);
+
+    let window = Window::new(1);
+    let (buffer, surface) = comp.create_surface();
+    let rect = WindowDims {
+        x: 1000,
+        y: 0,
+        width: 2000,
+        height: 2000,
+    };
+    f.new_window(
+        window,
+        false,
+        WindowData {
+            mapped: true,
+            dims: rect,
+            fullscreen: false,
+            maximized: false,
+        },
+    );
+    f.map_window(&comp, window, &surface.obj, &buffer);
+    f.run();
+    let id = f.check_new_surface();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert!(
+        data.toplevel()
+            .states
+            .contains(&xdg_toplevel::State::Fullscreen)
+    );
+    assert_eq!(data.toplevel().fullscreen_output.as_ref(), Some(&scaled));
+
+    f.testwl.configure_toplevel(
+        id,
+        1600,
+        1600,
+        vec![
+            xdg_toplevel::State::Fullscreen,
+            xdg_toplevel::State::Activated,
+        ],
+    );
+    f.run();
+    f.run();
+    assert_eq!(f.connection().window(window).dims, rect);
+
+    f.satellite.set_fullscreen(window, SetState::Remove);
+    f.run();
+    f.satellite.set_fullscreen(window, SetState::Add);
+    f.run();
+    f.run();
+    let data = f.testwl.get_surface_data(id).unwrap();
+    assert_eq!(data.toplevel().fullscreen_output.as_ref(), Some(&scaled));
+}
+
+/// A window the compositor puts on the scaled output after it was sized on
+/// the other is sized at the scaled output's scale from then on, before the
+/// compositor's own preferred scale for it arrives.
+#[test]
+fn a_window_entering_a_scaled_output_is_sized_at_its_scale() {
+    let mut f = TestFixture::new_pre_connect(|testwl| {
+        testwl.enable_fractional_scale();
+    });
+    let comp = f.compositor();
+    let (desk, scaled) = desk_and_scaled(&mut f);
+
+    let window = Window::new(1);
+    let (_, id) = f.create_toplevel(&comp, window);
+    f.testwl.move_surface_to_output(id, &desk);
+    f.run();
+    f.testwl.move_surface_to_output(id, &scaled);
+    f.run();
+    f.run();
+    f.testwl.configure_toplevel(id, 1600, 1600, vec![]);
+    f.run();
+    f.run();
+    assert_eq!(
+        f.connection().window(window).dims,
+        WindowDims {
+            x: 1000,
+            y: 0,
+            width: 2000,
+            height: 2000,
+        }
+    );
+}
+
 #[test]
 fn fullscreen_heuristic() {
     let (mut f, comp) = TestFixture::new_with_compositor();

@@ -170,6 +170,8 @@ pub struct Toplevel {
         ZxdgToplevelDecorationV1,
         Option<zxdg_toplevel_decoration_v1::Mode>,
     )>,
+    /// The output named by the last fullscreen request.
+    pub fullscreen_output: Option<WlOutput>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -953,6 +955,18 @@ impl Server {
         self.display.flush_clients().unwrap();
     }
 
+    /// The output's current mode and its logical size, as a compositor
+    /// scaling it reports them.
+    pub fn scale_output(&mut self, output: &WlOutput, mode: (i32, i32), logical: (i32, i32)) {
+        output.mode(wl_output::Mode::Current, mode.0, mode.1, 0);
+        if let Some(xdg) = self.state.outputs[output].xdg.as_ref() {
+            xdg.logical_size(logical.0, logical.1);
+            xdg.done();
+        }
+        output.done();
+        self.display.flush_clients().unwrap();
+    }
+
     pub fn move_xdg_output(&mut self, output: &WlOutput, x: i32, y: i32) {
         let xdg = self.state.outputs[output]
             .xdg
@@ -1623,11 +1637,12 @@ impl Dispatch<XdgToplevel, SurfaceId> for State {
                     None
                 };
             }
-            xdg_toplevel::Request::SetFullscreen { .. } => {
+            xdg_toplevel::Request::SetFullscreen { output } => {
                 let data = state.surfaces.get_mut(surface_id).unwrap();
                 let Some(SurfaceRole::Toplevel(toplevel)) = &mut data.role else {
                     unreachable!();
                 };
+                toplevel.fullscreen_output = output;
                 toplevel.states.push(xdg_toplevel::State::Fullscreen);
                 let states = toplevel.states.clone();
                 state.configure_toplevel(*surface_id, 100, 100, states);
@@ -1750,6 +1765,7 @@ impl Dispatch<XdgSurface, SurfaceId> for State {
                     title: None,
                     app_id: None,
                     decoration: None,
+                    fullscreen_output: None,
                 };
                 let data = state.surfaces.get_mut(surface_id).unwrap();
                 data.role = Some(SurfaceRole::Toplevel(t));
